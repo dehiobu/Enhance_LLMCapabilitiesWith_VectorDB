@@ -1,0 +1,206 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Library Book Recommendation System using RAG (Retrieval Augmented Generation) with SageMaker and OpenSearch'
+
+# ==========================================
+# PARAMETERS - Customize your deployment
+# ==========================================
+Parameters:
+  ProjectName:
+    Type: String
+    Default: 'LibraryRAG'
+    Description: Project name used for tagging and naming resources
+    
+  OpenSearchInstanceType:
+    Type: String
+    Default: 't3.small.search'
+    Description: OpenSearch instance type for vector database
+    AllowedValues:
+      - t3.small.search
+      - t3.medium.search
+      - m5.large.search
+      
+  SageMakerNotebookInstanceType:
+    Type: String
+    Default: 'ml.t3.medium'
+    Description: SageMaker notebook instance type
+    AllowedValues:
+      - ml.t3.medium
+      - ml.t3.large
+      - ml.m5.xlarge
+
+# ==========================================
+# RESOURCES - AWS Infrastructure Components
+# ==========================================
+Resources:
+
+  # ==========================================
+  # S3 BUCKET - Storage for book data and models
+  # ==========================================
+  DataBucket:
+    Type: 'AWS::S3::Bucket'
+    Properties:
+      BucketName: !Sub '${ProjectName}-data-${AWS::AccountId}-${AWS::Region}'
+      # Enable versioning to track changes to book data
+      VersioningConfiguration:
+        Status: Enabled
+      # Encrypt data at rest
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: 'AES256'
+      # Block public access for security
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-DataBucket'
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # ==========================================
+  # IAM ROLE - SageMaker Execution Role
+  # ==========================================
+  SageMakerExecutionRole:
+    Type: 'AWS::IAM::Role'
+    Properties:
+      RoleName: !Sub '${ProjectName}-SageMaker-Role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - sagemaker.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        # Full SageMaker access for model deployment
+        - 'arn:aws:iam::aws:policy/AmazonSageMakerFullAccess'
+        # S3 access for data storage
+        - 'arn:aws:iam::aws:policy/AmazonS3FullAccess'
+      Policies:
+        # Custom policy for OpenSearch access
+        - PolicyName: OpenSearchAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 'es:ESHttpGet'
+                  - 'es:ESHttpPut'
+                  - 'es:ESHttpPost'
+                  - 'es:ESHttpDelete'
+                  - 'es:ESHttpHead'
+                  - 'es:DescribeDomain'
+                Resource: !Sub 'arn:aws:es:${AWS::Region}:${AWS::AccountId}:domain/*'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-SageMaker-Role'
+
+  # ==========================================
+  # OPENSEARCH DOMAIN - Vector Database
+  # ==========================================
+  OpenSearchDomain:
+    Type: 'AWS::OpenSearchService::Domain'
+    Properties:
+      DomainName: !Sub '${ProjectName}-vector-db'
+      # OpenSearch version - latest stable version
+      EngineVersion: 'OpenSearch_2.11'
+      # Cluster configuration
+      ClusterConfig:
+        InstanceType: !Ref OpenSearchInstanceType
+        InstanceCount: 1
+        DedicatedMasterEnabled: false
+        ZoneAwarenessEnabled: false
+      # Storage configuration - 20GB for vector embeddings
+      EBSOptions:
+        EBSEnabled: true
+        VolumeType: 'gp3'
+        VolumeSize: 20
+      # Encryption at rest for security
+      EncryptionAtRestOptions:
+        Enabled: true
+      # Node-to-node encryption
+      NodeToNodeEncryptionOptions:
+        Enabled: true
+      # Enable fine-grained access control
+      AdvancedSecurityOptions:
+        Enabled: true
+        InternalUserDatabaseEnabled: true
+        MasterUserOptions:
+          MasterUserName: 'admin'
+          MasterUserPassword: !Sub '${ProjectName}Admin123!'
+      # Domain endpoint options
+      DomainEndpointOptions:
+        EnforceHTTPS: true
+      # Access policy - restrict to SageMaker role
+      AccessPolicies:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !GetAtt SageMakerExecutionRole.Arn
+            Action: 'es:*'
+            Resource: !Sub 'arn:aws:es:${AWS::Region}:${AWS::AccountId}:domain/${ProjectName}-vector-db/*'
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-OpenSearch'
+
+  # ==========================================
+  # SAGEMAKER NOTEBOOK INSTANCE
+  # ==========================================
+  SageMakerNotebook:
+    Type: 'AWS::SageMaker::NotebookInstance'
+    Properties:
+      NotebookInstanceName: !Sub '${ProjectName}-Notebook'
+      InstanceType: !Ref SageMakerNotebookInstanceType
+      RoleArn: !GetAtt SageMakerExecutionRole.Arn
+      # Set default code repository (optional - can be added later)
+      # DefaultCodeRepository: 'https://github.com/your-repo/library-rag'
+      # Volume size for notebook storage
+      VolumeSizeInGB: 20
+      # Direct internet access for downloading models
+      DirectInternetAccess: Enabled
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-Notebook'
+        - Key: Project
+          Value: !Ref ProjectName
+
+# ==========================================
+# OUTPUTS - Important endpoints and values
+# ==========================================
+Outputs:
+  DataBucketName:
+    Description: S3 bucket for storing book data and models
+    Value: !Ref DataBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-DataBucket'
+      
+  OpenSearchDomainEndpoint:
+    Description: OpenSearch domain endpoint for vector database
+    Value: !GetAtt OpenSearchDomain.DomainEndpoint
+    Export:
+      Name: !Sub '${AWS::StackName}-OpenSearchEndpoint'
+      
+  OpenSearchDomainName:
+    Description: OpenSearch domain name
+    Value: !Ref OpenSearchDomain
+    Export:
+      Name: !Sub '${AWS::StackName}-OpenSearchDomain'
+      
+  SageMakerNotebookURL:
+    Description: URL to access SageMaker Notebook
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/sagemaker/home?region=${AWS::Region}#/notebook-instances/${SageMakerNotebook}'
+    
+  SageMakerRoleArn:
+    Description: IAM Role ARN for SageMaker
+    Value: !GetAtt SageMakerExecutionRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-SageMakerRole'
+      
+  DeploymentRegion:
+    Description: AWS Region where resources are deployed
+    Value: !Ref 'AWS::Region'
